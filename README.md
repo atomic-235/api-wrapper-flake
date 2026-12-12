@@ -62,8 +62,8 @@ TWILIO_API_SECRET: ...
 ```
 
 `TWILIO_ACCOUNT_SID` (`AC...`) is the resource identifier in the URL path, not a
-credential. Put it in the profile's `vars`, or inline it in the path — sops only
-needs the two secrets.
+credential. It can live in `vars` (plaintext) or in the sops file alongside the
+two secrets; placeholders resolve from both.
 
 `sops` and `age-plugin-yubikey` must be on `PATH`; decryption follows the
 YubiKey policy in `.sops.yaml`. The binary never prints the decrypted object:
