@@ -15,9 +15,10 @@ Secrets never enter argv, the environment, or the output.
 - **Secrets**: the binary resolves `secrets_root/<profile.secrets>`, runs
   `sops decrypt --output-type json <file>`, and parses the result. JSON on
   stdin overrides the file (explicit `sops decrypt | api-wrapper`, or tests).
-- **Placeholders**: `{SECRET_NAME}` in path, query, headers, form values and
-  payload are replaced from the decrypted object, so the caller never needs to
-  know the account SID or key.
+- **Placeholders**: `{NAME}` in path, query, headers, form values and payload
+  are replaced from the profile's `vars` (plain, non-secret) plus the decrypted
+  secrets; secrets win on a name collision. The caller never needs to know the
+  account SID or key.
 
 ## Config
 
@@ -31,6 +32,7 @@ else `~/.config/api-wrapper/profiles.json`. See `profiles.example.json`.
     "twilio": {
       "base_url": "https://api.twilio.com",
       "secrets": "twilio.yaml",
+      "vars": { "TWILIO_ACCOUNT_SID": "AC_PLACEHOLDER" },
       "auth": {
         "type": "basic",
         "username": "TWILIO_API_KEY",
@@ -43,20 +45,25 @@ else `~/.config/api-wrapper/profiles.json`. See `profiles.example.json`.
 ```
 
 `secrets` is a filename relative to `secrets_root`; absolute paths and `..` are
-rejected. Auth types: `none`, `basic` (`username`, `password`), `bearer`
+rejected. `vars` holds non-secret values usable in placeholders (account ids,
+project ids). Auth types: `none`, `basic` (`username`, `password`), `bearer`
 (`token`), `header` (`name`, `value`), `query` (`name`, `value`). Every
 referenced name is a key in the decrypted sops file. A profile with no `secrets`
 makes no sops call.
 
 ## Secrets
 
-One dedicated file per provider. For Twilio:
+One dedicated file per provider. Twilio has **two credentials** plus an
+identifier that is not a secret:
 
 ```yaml
-TWILIO_ACCOUNT_SID: AC...
 TWILIO_API_KEY: SK...
 TWILIO_API_SECRET: ...
 ```
+
+`TWILIO_ACCOUNT_SID` (`AC...`) is the resource identifier in the URL path, not a
+credential. Put it in the profile's `vars`, or inline it in the path — sops only
+needs the two secrets.
 
 `sops` and `age-plugin-yubikey` must be on `PATH`; decryption follows the
 YubiKey policy in `.sops.yaml`. The binary never prints the decrypted object:

@@ -4,6 +4,7 @@
     "twilio": {
       "base_url": "https://api.twilio.com",
       "secrets": "twilio.yaml",
+      "vars": { "TWILIO_ACCOUNT_SID": "AC_PLACEHOLDER" },
       "auth": {
         "type": "basic",
         "username": "TWILIO_API_KEY",

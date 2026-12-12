@@ -63,6 +63,9 @@ struct Profile {
     /// Sops file, relative to `secrets_root`. No file means no sops call.
     #[serde(default)]
     secrets: Option<String>,
+    /// Non-secret values usable in placeholders (e.g. an account id in a path).
+    #[serde(default)]
+    vars: HashMap<String, String>,
     #[serde(default)]
     auth: Auth,
     #[serde(default)]
@@ -135,6 +138,17 @@ fn main() -> Result<()> {
             println!("profile   {profile}");
             println!("base_url  {}", entry.base_url);
             println!("secrets   {}", entry.secrets.as_deref().unwrap_or("-"));
+            if !entry.vars.is_empty() {
+                let mut vars: Vec<&String> = entry.vars.keys().collect();
+                vars.sort();
+                println!(
+                    "vars      {}",
+                    vars.iter()
+                        .map(|var| var.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             println!("auth      {}", auth_summary(&entry.auth));
             if !entry.headers.is_empty() {
                 let mut headers: Vec<&String> = entry.headers.keys().collect();
@@ -501,13 +515,18 @@ fn run_request(
         .ok_or_else(|| unknown_profile(profile_name, &config.profiles))?;
     let secrets = load_secrets(config, profile)?;
 
+    // Placeholders resolve from plain non-secret vars and secrets; secrets win
+    // on a name collision, and auth always resolves from secrets only.
+    let mut values = profile.vars.clone();
+    values.extend(secrets.clone());
+
     let auth = resolve_auth(&profile.auth, &secrets)?;
-    let path = substitute(path, &secrets);
+    let path = substitute(path, &values);
 
     let mut query: Vec<(String, String)> = options
         .query
         .iter()
-        .map(|(key, value)| (key.clone(), substitute(value, &secrets)))
+        .map(|(key, value)| (key.clone(), substitute(value, &values)))
         .collect();
     if let AuthValue::Query(name, value) = &auth {
         query.push((name.clone(), value.clone()));
@@ -519,7 +538,7 @@ fn run_request(
         request = request.set(name, value);
     }
     for (name, value) in &options.headers {
-        request = request.set(name, &substitute(value, &secrets));
+        request = request.set(name, &substitute(value, &values));
     }
     match &auth {
         AuthValue::None | AuthValue::Query(..) => {}
@@ -542,7 +561,7 @@ fn run_request(
         }
         request
             .set("Content-Type", "application/json")
-            .send_string(&substitute(payload, &secrets))
+            .send_string(&substitute(payload, &values))
     } else if !options.form.is_empty() {
         let form: Vec<(&str, &str)> = options
             .form
