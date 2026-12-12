@@ -1,0 +1,46 @@
+{
+  "profiles": {
+    "twilio": {
+      "base_url": "https://api.twilio.com",
+      "auth": {
+        "type": "basic",
+        "username": "TWILIO_API_KEY",
+        "password": "TWILIO_API_SECRET"
+      },
+      "headers": {
+        "Accept": "application/json"
+      }
+    },
+    "twilio-verify": {
+      "base_url": "https://verify.twilio.com/v2",
+      "auth": {
+        "type": "basic",
+        "username": "TWILIO_API_KEY",
+        "password": "TWILIO_API_SECRET"
+      }
+    },
+    "twilio-lookups": {
+      "base_url": "https://lookups.twilio.com/v2",
+      "auth": {
+        "type": "basic",
+        "username": "TWILIO_API_KEY",
+        "password": "TWILIO_API_SECRET"
+      }
+    },
+    "twilio-pricing": {
+      "base_url": "https://pricing.twilio.com/v1",
+      "auth": {
+        "type": "basic",
+        "username": "TWILIO_API_KEY",
+        "password": "TWILIO_API_SECRET"
+      }
+    },
+    "example-bearer": {
+      "base_url": "https://api.example.com",
+      "auth": {
+        "type": "bearer",
+        "token": "EXAMPLE_API_KEY"
+      }
+    }
+  }
+}
