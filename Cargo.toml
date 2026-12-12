@@ -1,6 +1,6 @@
 [package]
 name = "api-wrapper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Generic authenticated HTTP client: secrets on stdin, raw API requests on argv"
 license = "MIT"

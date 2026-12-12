@@ -1,21 +1,23 @@
 # api-wrapper-flake
 
-A generic authenticated HTTP client. The point is **credential isolation**:
-the caller (human or agent) supplies a profile, method, path and payload; the
-credentials arrive on **stdin** from `sops` and never appear in argv, the
-environment, or the tool's output.
+A generic authenticated HTTP client. The profile names a sops file; the Rust
+binary runs `sops decrypt`, applies auth, and sends a raw request. There is no
+shell wrapper — config resolution and secret handling live in the binary.
 
-No provider-specific commands. Twilio, Stripe, GitHub, whatever — it is a raw
-HTTP request with auth applied from a profile.
+Secrets never enter argv, the environment, or the output.
 
 ## Model
 
-- **Profiles** (`profiles.json`): base URL, auth scheme, default headers.
-- **Secrets** (stdin JSON): a flat object; profile auth points at key names.
+- **Config** (`profiles.json`): `secrets_root` plus a map of profiles.
+- **Profile**: `base_url`, `secrets` (sops filename, relative to the root),
+  `auth`, default `headers`.
 - **Request**: `api-wrapper <profile> <METHOD> <path> [options]`.
+- **Secrets**: the binary resolves `secrets_root/<profile.secrets>`, runs
+  `sops decrypt --output-type json <file>`, and parses the result. JSON on
+  stdin overrides the file (explicit `sops decrypt | api-wrapper`, or tests).
 - **Placeholders**: `{SECRET_NAME}` in path, query, headers, form values and
-  payload are replaced with values from the stdin JSON. The caller never needs
-  to know the account SID or key.
+  payload are replaced from the decrypted object, so the caller never needs to
+  know the account SID or key.
 
 ## Config
 
@@ -40,33 +42,30 @@ else `~/.config/api-wrapper/profiles.json`. See `profiles.example.json`.
 }
 ```
 
-`secrets_root` and `secrets` are wrapper metadata: the binary ignores them, the
-wrapper uses them to decide which sops file to decrypt. `secrets` is a filename
-relative to `secrets_root`; absolute paths and `..` are rejected. Auth types:
-`none`, `basic` (`username`, `password`), `bearer` (`token`), `header` (`name`,
-`value`), `query` (`name`, `value`). Every referenced name is a key in the
-stdin secrets object.
+`secrets` is a filename relative to `secrets_root`; absolute paths and `..` are
+rejected. Auth types: `none`, `basic` (`username`, `password`), `bearer`
+(`token`), `header` (`name`, `value`), `query` (`name`, `value`). Every
+referenced name is a key in the decrypted sops file. A profile with no `secrets`
+makes no sops call.
 
 ## Secrets
 
-```bash
-sops decrypt --output-type json secrets/twilio.yaml | api-wrapper ...
+One dedicated file per provider. For Twilio:
+
+```yaml
+TWILIO_ACCOUNT_SID: AC...
+TWILIO_API_KEY: SK...
+TWILIO_API_SECRET: ...
 ```
 
-The document is a flat object:
+`sops` and `age-plugin-yubikey` must be on `PATH`; decryption follows the
+YubiKey policy in `.sops.yaml`. The binary never prints the decrypted object:
+`profiles`/`show` print key names only, and errors do not echo secrets.
 
-```json
-{
-  "TWILIO_API_KEY": "SK...",
-  "TWILIO_API_SECRET": "...",
-  "TWILIO_ACCOUNT_SID": "AC..."
-}
-```
-
-## Usage (through the wrapper)
+## Usage
 
 ```bash
-# List profiles / inspect one (prints key names, never values)
+# List profiles / inspect one (key names only, never values)
 api-wrapper profiles
 api-wrapper show twilio
 
@@ -74,7 +73,7 @@ api-wrapper show twilio
 api-wrapper twilio GET '/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}.json'
 api-wrapper twilio GET '/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Balance.json'
 
-# Lookup (basic is free; line type/status are paid)
+# Lookup (basic free; line type $0.008, line status $0.007, caller name $0.01 US-only)
 api-wrapper twilio-lookups GET '/PhoneNumbers/%2B971502660212?Fields=line_type_intelligence,line_status'
 
 # Voice: speak a message (form-encoded, TwiML body)
@@ -97,137 +96,12 @@ Options: `--payload JSON`, `--form K=V` (repeatable), `--query K=V`,
 Output is pretty-printed JSON when the response parses as JSON, otherwise raw.
 HTTP errors print `HTTP <status>: <body>` and exit non-zero.
 
-**Direct binary use** (no wrapper) still works; pipe the sops file yourself:
+**Direct stdin** still works and takes precedence over the sops file:
 
 ```bash
 sops decrypt --output-type json secrets/twilio.yaml \
   | api-wrapper twilio GET '/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Balance.json'
 ```
-
-## dotfiles integration (generic, one wrapper for every provider)
-
-The wrapper is provider-agnostic: the profile names its sops file in
-`profiles.json`, the wrapper decrypts that file and pipes it to the binary.
-Adding an API is a config + sops-file change, not a wrapper change.
-
-Create one sops file per provider (the existing `nix/.sops.yaml` rule
-`secrets/.*\.yaml$` covers all of them):
-
-```bash
-cd ~/projects/personal/dotfiles/nix
-sops secrets/twilio.yaml
-# TWILIO_ACCOUNT_SID: AC...
-# TWILIO_API_KEY: SK...
-# TWILIO_API_SECRET: ...
-
-sops secrets/example.yaml
-# EXAMPLE_API_KEY: ...
-```
-
-Then point the profiles at them:
-
-```json
-{
-  "secrets_root": "~/projects/personal/dotfiles/nix/secrets",
-  "profiles": {
-    "twilio": { "base_url": "https://api.twilio.com", "secrets": "twilio.yaml", "...": "..." },
-    "example-bearer": { "base_url": "https://api.example.com", "secrets": "example.yaml", "...": "..." }
-  }
-}
-```
-
-Wire the flake and one generic wrapper:
-
-```nix
-# nix/flake.nix — inputs
-api-wrapper-flake = {
-  url = "github:atomic-235/api-wrapper-flake";
-  inputs.nixpkgs.follows = "nixpkgs";
-};
-
-# nix/flake.nix — overlays
-api-wrapper-flake.overlays.default
-```
-
-```nix
-# nix/home/scripts.nix
-apiWrapperPkg = pkgs.api-wrapper;
-
-# API wrapper — reads the profile's sops file from the config, decrypts it,
-# and pipes it to the Rust CLI. The agent calls
-# `api-wrapper <profile> <METHOD> <path>`; secrets are never visible to it.
-(writeScript "api-wrapper" {
-  checkPhase = "skip";
-  text = ''
-    bin=${apiWrapperPkg}/bin/api-wrapper
-
-    case "''${1:-}" in
-      profiles|show|help|--help|-h|--version|-V) exec "$bin" "$@";;
-    esac
-
-    profiles="''${API_PROFILES:-${config.home.homeDirectory}/.config/api-wrapper/profiles.json}"
-    profile="''${1:-}"
-    if [ -z "$profile" ]; then
-      echo "usage: api-wrapper <profile> <METHOD> <path>" >&2
-      exit 1
-    fi
-
-    file="$(${pkgs.jq}/bin/jq -r --arg p "$profile" \
-      '.profiles[$p].secrets // empty' "$profiles")"
-    if [ -z "$file" ]; then
-      printf '{}' | "$bin" "$@"
-      exit $?
-    fi
-    case "$file" in
-      /*|*..*) echo "api-wrapper: secrets must be relative" >&2; exit 1;;
-    esac
-
-    root="$(${pkgs.jq}/bin/jq -r '.secrets_root // empty' "$profiles")"
-    [ -n "$root" ] || root="''${SECRETS_DIR:-${config.home.homeDirectory}/projects/personal/dotfiles/nix/secrets}"
-    case "$root" in
-      "~") root="$HOME" ;;
-      "~/"*) root="$HOME/''${root#\~/}" ;;
-    esac
-
-    path="$root/$file"
-    if [ ! -f "$path" ]; then
-      echo "api-wrapper: no sops file $path" >&2
-      exit 1
-    fi
-
-    ${pkgs.sops}/bin/sops decrypt --output-type json "$path" | "$bin" "$@"
-  '';
-})
-```
-
-Usage carries no sops prefix:
-
-```bash
-api-wrapper twilio GET '/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Balance.json'
-api-wrapper example-bearer GET '/v1/things'
-```
-
-Adding a provider: create `secrets/<name>.yaml`, add a profile with
-`"secrets": "<name>.yaml"`, done. No wrapper or code edits.
-
-The sops file comes from the user-owned `profiles.json`, never from argv or an
-environment variable. Paths are relative to `secrets_root`; absolute paths and
-`..` are rejected. Do not add an `API_SOPS_FILE` escape hatch: that lets the
-agent point the wrapper at `ai.yaml` and exfiltrate unrelated secrets in a
-request body.
-
-The standalone `apiw` script in this repo implements the same logic for
-non-Nix use.
-
-This repo is not wired into `../dotfiles` yet: the flake input would break
-evaluation until the GitHub repo exists. Push it, then apply the patch above.
-
-## Why stdin
-
-Anything in argv is visible in `ps`, shell history, and process listings.
-Anything in the environment is inherited by child processes and readable from
-`/proc`. A pipe from `sops` keeps the secret in memory of the two processes
-that need it.
 
 ## Install
 
@@ -244,8 +118,50 @@ that need it.
 }
 ```
 
-Before the first CI release, `.#default` has no published asset to fetch; build
-from source with `nix build .#static`.
+The binary shells out to `sops`, so `sops` and `age-plugin-yubikey` must be
+installed. No wrapper script is needed.
+
+## dotfiles integration
+
+The package is installed directly and the config is Nix-managed; the binary
+handles the rest:
+
+```nix
+# nix/home/scripts.nix
+home.packages = [ apiWrapperPkg ];
+
+xdg.configFile."api-wrapper/profiles.json".text = builtins.toJSON {
+  secrets_root = "${config.home.homeDirectory}/projects/personal/dotfiles/nix/secrets";
+  profiles = {
+    twilio = {
+      base_url = "https://api.twilio.com";
+      secrets = "twilio.yaml";
+      auth = {
+        type = "basic";
+        username = "TWILIO_API_KEY";
+        password = "TWILIO_API_SECRET";
+      };
+      headers = { Accept = "application/json"; };
+    };
+  };
+};
+```
+
+## Adding a provider
+
+1. Create `secrets/<name>.yaml` with `sops secrets/<name>.yaml`.
+2. Add a profile with `"secrets": "<name>.yaml"` and the auth block.
+3. Done — no code or wrapper changes.
+
+## Security notes
+
+- The sops file is chosen by the user-owned config, never by argv or an
+  environment variable.
+- Paths are relative to `secrets_root`; absolute paths and `..` are rejected.
+- Do not point a profile at a broad group (`personal.yaml`, `ai.yaml`): the
+  binary holds the whole decrypted file in memory for the request.
+- API keys restrict products, not destinations. A voice-enabled key can dial
+  any number the account's geo permissions allow.
 
 ## Known gaps
 

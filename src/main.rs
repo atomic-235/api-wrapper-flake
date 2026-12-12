@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,14 +10,15 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-/// Generic authenticated HTTP client. Secrets arrive as JSON on stdin, piped
-/// from `sops decrypt`; the caller only supplies profile, method and path.
+/// Generic authenticated HTTP client. The profile names a sops file; the CLI
+/// decrypts it, applies auth, and sends a raw request. Secrets never enter
+/// argv, the environment, or the output.
 #[derive(Parser)]
 #[command(
     name = "api-wrapper",
     version,
     about,
-    after_help = "Raw requests: api-wrapper <profile> <METHOD> <path> [--payload JSON] [--form K=V] [--query K=V] [--header K=V] [--base URL] [--raw]\n\nSecrets: sops decrypt --output-type json <file> | api-wrapper ...\n\n{NAME} placeholders in path, query, headers, form values and payload are\nreplaced from the stdin JSON."
+    after_help = "Request: api-wrapper <profile> <METHOD> <path> [--payload JSON] [--form K=V] [--query K=V] [--header K=V] [--base URL] [--raw]\n\nSecrets are read from the sops file named by the profile (decrypted with\n`sops decrypt --output-type json`). JSON on stdin overrides the file, for tests\nor explicit `sops decrypt | api-wrapper` use.\n\n{NAME} placeholders in path, query, headers, form values and payload are\nreplaced from the decrypted secrets."
 )]
 struct Cli {
     /// Profiles JSON (default: $API_PROFILES, then ~/.config/api-wrapper/profiles.json)
@@ -43,9 +44,25 @@ enum Command {
     External(Vec<String>),
 }
 
+#[derive(Deserialize)]
+struct ConfigFile {
+    #[serde(default)]
+    secrets_root: Option<String>,
+    #[serde(default)]
+    profiles: HashMap<String, Profile>,
+}
+
+struct Config {
+    secrets_root: Option<String>,
+    profiles: HashMap<String, Profile>,
+}
+
 #[derive(Deserialize, Clone)]
 struct Profile {
     base_url: String,
+    /// Sops file, relative to `secrets_root`. No file means no sops call.
+    #[serde(default)]
+    secrets: Option<String>,
     #[serde(default)]
     auth: Auth,
     #[serde(default)]
@@ -95,14 +112,14 @@ enum AuthValue {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let path = profiles_path(cli.profiles)?;
-    let profiles = load_profiles(&path)?;
+    let config = load_config(&path)?;
 
     match cli.command {
         Command::Profiles => {
-            let mut names: Vec<&String> = profiles.keys().collect();
+            let mut names: Vec<&String> = config.profiles.keys().collect();
             names.sort();
             for name in names {
-                let profile = &profiles[name];
+                let profile = &config.profiles[name];
                 println!(
                     "{name:<12} {}  {}",
                     profile.base_url,
@@ -111,11 +128,13 @@ fn main() -> Result<()> {
             }
         }
         Command::Show { profile } => {
-            let entry = profiles
+            let entry = config
+                .profiles
                 .get(&profile)
-                .ok_or_else(|| unknown_profile(&profile, &profiles))?;
+                .ok_or_else(|| unknown_profile(&profile, &config.profiles))?;
             println!("profile   {profile}");
             println!("base_url  {}", entry.base_url);
+            println!("secrets   {}", entry.secrets.as_deref().unwrap_or("-"));
             println!("auth      {}", auth_summary(&entry.auth));
             if !entry.headers.is_empty() {
                 let mut headers: Vec<&String> = entry.headers.keys().collect();
@@ -132,7 +151,7 @@ fn main() -> Result<()> {
         }
         Command::External(args) => {
             let (profile_name, method, path, options) = parse_request(args)?;
-            run_request(&profile_name, &method, &path, options, &profiles, cli.raw)?;
+            run_request(&profile_name, &method, &path, options, &config, cli.raw)?;
         }
     }
 
@@ -153,15 +172,28 @@ fn profiles_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
     Ok(base.join("api-wrapper").join("profiles.json"))
 }
 
-fn load_profiles(path: &PathBuf) -> Result<HashMap<String, Profile>> {
+fn load_config(path: &PathBuf) -> Result<Config> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read profiles from {}", path.display()))?;
     let value: Value = serde_json::from_str(&raw)
         .with_context(|| format!("parse profiles JSON from {}", path.display()))?;
 
-    // Accept both {"profiles": {...}} and a bare profile map.
-    let map = value.get("profiles").cloned().unwrap_or(value);
-    serde_json::from_value(map).with_context(|| format!("parse profiles in {}", path.display()))
+    // Accept both {"secrets_root": ..., "profiles": {...}} and a bare profile map.
+    if value.get("profiles").is_some() {
+        let file: ConfigFile = serde_json::from_value(value)
+            .with_context(|| format!("parse profiles in {}", path.display()))?;
+        Ok(Config {
+            secrets_root: file.secrets_root,
+            profiles: file.profiles,
+        })
+    } else {
+        let profiles: HashMap<String, Profile> = serde_json::from_value(value)
+            .with_context(|| format!("parse profiles in {}", path.display()))?;
+        Ok(Config {
+            secrets_root: None,
+            profiles,
+        })
+    }
 }
 
 fn unknown_profile(name: &str, profiles: &HashMap<String, Profile>) -> anyhow::Error {
@@ -180,15 +212,44 @@ fn auth_summary(auth: &Auth) -> String {
     }
 }
 
-fn read_secrets() -> Result<HashMap<String, String>> {
-    let mut raw = String::new();
-    std::io::stdin()
-        .read_to_string(&mut raw)
-        .context("read secrets from stdin")?;
-    if raw.trim().is_empty() {
-        bail!("no secrets on stdin: pipe `sops decrypt --output-type json <file>` into api-wrapper");
+/// JSON on stdin wins when present (explicit `sops decrypt | api-wrapper` or
+/// tests). Otherwise decrypt the sops file named by the profile.
+fn load_secrets(config: &Config, profile: &Profile) -> Result<HashMap<String, String>> {
+    if !std::io::stdin().is_terminal() {
+        let mut raw = String::new();
+        std::io::stdin()
+            .read_to_string(&mut raw)
+            .context("read secrets from stdin")?;
+        if !raw.trim().is_empty() {
+            return parse_secrets(&raw);
+        }
     }
-    let value: Value = serde_json::from_str(&raw).context("parse secrets JSON from stdin")?;
+
+    let Some(file) = profile.secrets.as_deref() else {
+        return Ok(HashMap::new());
+    };
+    let path = secrets_path(config, file)?;
+    if !path.is_file() {
+        bail!(
+            "no sops file {} (profile secrets = {file:?})",
+            path.display()
+        );
+    }
+
+    let output = std::process::Command::new("sops")
+        .args(["decrypt", "--output-type", "json"])
+        .arg(&path)
+        .output()
+        .context("run sops; is it installed and on PATH?")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("sops decrypt failed for {}: {}", path.display(), stderr.trim());
+    }
+    parse_secrets(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_secrets(raw: &str) -> Result<HashMap<String, String>> {
+    let value: Value = serde_json::from_str(raw).context("parse secrets JSON")?;
     let Value::Object(map) = value else {
         bail!("secrets JSON must be an object");
     };
@@ -205,11 +266,39 @@ fn read_secrets() -> Result<HashMap<String, String>> {
     Ok(secrets)
 }
 
-fn secret<'a>(secrets: &'a HashMap<String, String>, key: &str) -> Result<&'a str> {
-    secrets
-        .get(key)
-        .map(String::as_str)
-        .ok_or_else(|| anyhow!("secret {key} missing from stdin JSON"))
+fn secrets_path(config: &Config, file: &str) -> Result<PathBuf> {
+    if file.is_empty() {
+        bail!("profile has an empty secrets filename");
+    }
+    if file.starts_with('/') || file.split('/').any(|part| part == "..") {
+        bail!("secrets must be a relative filename without '..' (got {file})");
+    }
+
+    let root = config
+        .secrets_root
+        .clone()
+        .or_else(|| std::env::var("SECRETS_DIR").ok().filter(|value| !value.is_empty()))
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| format!("{home}/projects/personal/dotfiles/nix/secrets"))
+        })
+        .ok_or_else(|| anyhow!("no secrets_root, SECRETS_DIR or HOME"))?;
+
+    Ok(PathBuf::from(expand_tilde(&root)?).join(file))
+}
+
+fn expand_tilde(path: &str) -> Result<String> {
+    if path == "~" || path.starts_with("~/") {
+        let home = std::env::var("HOME").context("HOME is not set; cannot expand ~")?;
+        Ok(if path == "~" {
+            home
+        } else {
+            format!("{home}/{}", &path[2..])
+        })
+    } else {
+        Ok(path.to_string())
+    }
 }
 
 /// Replace `{SECRET_NAME}` in a value with the matching secret. Only
@@ -347,6 +436,7 @@ fn parse_kv(raw: &str) -> Result<(String, String)> {
 
 fn resolve_auth(auth: &Auth, secrets: &HashMap<String, String>) -> Result<AuthValue> {
     Ok(match auth {
+        // An unauthenticated profile needs no secrets at all.
         Auth::None => AuthValue::None,
         Auth::Basic { username, password } => AuthValue::Basic(
             secret(secrets, username)?.to_string(),
@@ -362,6 +452,13 @@ fn resolve_auth(auth: &Auth, secrets: &HashMap<String, String>) -> Result<AuthVa
             substitute(&secret(secrets, value)?, secrets),
         ),
     })
+}
+
+fn secret<'a>(secrets: &'a HashMap<String, String>, key: &str) -> Result<&'a str> {
+    secrets
+        .get(key)
+        .map(String::as_str)
+        .ok_or_else(|| anyhow!("secret {key} missing from the sops file"))
 }
 
 fn build_url(
@@ -395,13 +492,14 @@ fn run_request(
     method: &str,
     path: &str,
     options: Options,
-    profiles: &HashMap<String, Profile>,
+    config: &Config,
     raw: bool,
 ) -> Result<()> {
-    let profile = profiles
+    let profile = config
+        .profiles
         .get(profile_name)
-        .ok_or_else(|| unknown_profile(profile_name, profiles))?;
-    let secrets = read_secrets()?;
+        .ok_or_else(|| unknown_profile(profile_name, &config.profiles))?;
+    let secrets = load_secrets(config, profile)?;
 
     let auth = resolve_auth(&profile.auth, &secrets)?;
     let path = substitute(path, &secrets);
