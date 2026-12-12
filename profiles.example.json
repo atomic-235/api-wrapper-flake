@@ -1,8 +1,9 @@
 {
+  "secrets_root": "~/projects/personal/dotfiles/nix/secrets",
   "profiles": {
     "twilio": {
       "base_url": "https://api.twilio.com",
-      "sops_group": "twilio",
+      "secrets": "twilio.yaml",
       "auth": {
         "type": "basic",
         "username": "TWILIO_API_KEY",
@@ -14,7 +15,7 @@
     },
     "twilio-verify": {
       "base_url": "https://verify.twilio.com/v2",
-      "sops_group": "twilio",
+      "secrets": "twilio.yaml",
       "auth": {
         "type": "basic",
         "username": "TWILIO_API_KEY",
@@ -23,7 +24,7 @@
     },
     "twilio-lookups": {
       "base_url": "https://lookups.twilio.com/v2",
-      "sops_group": "twilio",
+      "secrets": "twilio.yaml",
       "auth": {
         "type": "basic",
         "username": "TWILIO_API_KEY",
@@ -32,7 +33,7 @@
     },
     "twilio-pricing": {
       "base_url": "https://pricing.twilio.com/v1",
-      "sops_group": "twilio",
+      "secrets": "twilio.yaml",
       "auth": {
         "type": "basic",
         "username": "TWILIO_API_KEY",
@@ -41,7 +42,7 @@
     },
     "example-bearer": {
       "base_url": "https://api.example.com",
-      "sops_group": "example",
+      "secrets": "example.yaml",
       "auth": {
         "type": "bearer",
         "token": "EXAMPLE_API_KEY"

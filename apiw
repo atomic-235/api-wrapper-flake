@@ -1,6 +1,9 @@
 #!/bin/sh
-# Generic sops wrapper. The sops group is a property of the profile, so adding
-# a provider is a config + sops-file change, not a code change.
+# Generic sops wrapper. The profile names its sops file in the config, so
+# adding a provider is a config + sops-file change, not a code change.
+#
+# The config (profiles.json) is the only place that decides which sops file a
+# profile may decrypt. The file is never accepted from argv or the environment.
 #
 # Install as `apiw` (or set API_WRAPPER_BIN) to avoid recursing into itself.
 set -eu
@@ -20,16 +23,32 @@ if [ -z "$profile" ]; then
   exit 1
 fi
 
-group="$(jq -r --arg p "$profile" '.profiles[$p].sops_group // empty' "$profiles")"
-if [ -z "$group" ]; then
-  echo "api-wrapper: profile '$profile' has no sops_group in $profiles" >&2
+file="$(jq -r --arg p "$profile" '.profiles[$p].secrets // empty' "$profiles")"
+if [ -z "$file" ]; then
+  # No sops file for this profile (e.g. auth: none). Feed an empty object.
+  printf '{}' | "$bin" "$@"
+  exit $?
+fi
+case "$file" in
+  /*|*..*)
+    echo "api-wrapper: secrets must be a relative filename under the secrets root ($file)" >&2
+    exit 1
+    ;;
+esac
+
+root="$(jq -r '.secrets_root // empty' "$profiles")"
+if [ -z "$root" ]; then
+  root="${SECRETS_DIR:-$HOME/projects/personal/dotfiles/nix/secrets}"
+fi
+case "$root" in
+  "~") root="$HOME" ;;
+  "~/"*) root="$HOME/${root#\~/}" ;;
+esac
+
+path="$root/$file"
+if [ ! -f "$path" ]; then
+  echo "api-wrapper: no sops file $path (profile '$profile')" >&2
   exit 1
 fi
 
-file="${SECRETS_DIR:-$HOME/projects/personal/dotfiles/nix/secrets}/$group.yaml"
-if [ ! -f "$file" ]; then
-  echo "api-wrapper: no sops group '$group' ($file)" >&2
-  exit 1
-fi
-
-sops decrypt --output-type json "$file" | "$bin" "$@"
+sops decrypt --output-type json "$path" | "$bin" "$@"

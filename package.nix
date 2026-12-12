@@ -14,11 +14,9 @@ let
     }
     .${system} or (throw "api-wrapper: unsupported system ${system}");
 
-  hash =
-    data.assets.${system} or (throw ''
-      api-wrapper: no published asset for ${system} yet.
-      Run the Release workflow (or build .#static) and commit the updated version.json.
-    '');
+  # No asset hash exists before the first CI release. Fail only if someone
+  # actually builds the default package, not when the flake is evaluated.
+  hash = data.assets.${system} or lib.fakeHash;
 in
 stdenvNoCC.mkDerivation {
   pname = "api-wrapper";
