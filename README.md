@@ -27,6 +27,7 @@ else `~/.config/api-wrapper/profiles.json`. See `profiles.example.json`.
   "profiles": {
     "twilio": {
       "base_url": "https://api.twilio.com",
+      "sops_group": "twilio",
       "auth": {
         "type": "basic",
         "username": "TWILIO_API_KEY",
@@ -38,9 +39,10 @@ else `~/.config/api-wrapper/profiles.json`. See `profiles.example.json`.
 }
 ```
 
-Auth types: `none`, `basic` (`username`, `password`), `bearer` (`token`),
-`header` (`name`, `value`), `query` (`name`, `value`). Every referenced name is
-a key in the stdin secrets object.
+`sops_group` is wrapper metadata: the binary ignores it, the wrapper uses it to
+decide which sops file to decrypt. Auth types: `none`, `basic` (`username`,
+`password`), `bearer` (`token`), `header` (`name`, `value`), `query` (`name`,
+`value`). Every referenced name is a key in the stdin secrets object.
 
 ## Secrets
 
@@ -99,15 +101,14 @@ Options: `--payload JSON`, `--form K=V` (repeatable), `--query K=V`,
 Output is pretty-printed JSON when the response parses as JSON, otherwise raw.
 HTTP errors print `HTTP <status>: <body>` and exit non-zero.
 
-## dotfiles integration (same pattern as `telegram`)
+## dotfiles integration (generic, one wrapper for every provider)
 
-The binary is meant to sit behind the same wrapper shape as
-`dotfiles/nix/home/scripts.nix` uses for telegram: sops decrypts a group file
-and pipes it straight into the tool, so the secret is never in argv, never in
-the environment, and never in the agent's view.
+The wrapper is provider-agnostic: it reads the profile's `sops_group` from
+`profiles.json`, decrypts that group, and pipes it to the binary. Adding an API
+is a config + sops-file change, not a wrapper change.
 
-Create the group file first (the existing `nix/.sops.yaml` rule
-`secrets/.*\.yaml$` covers it):
+Create a group file per provider (the existing `nix/.sops.yaml` rule
+`secrets/.*\.yaml$` covers all of them):
 
 ```bash
 cd ~/projects/personal/dotfiles/nix
@@ -115,9 +116,12 @@ sops secrets/twilio.yaml
 # TWILIO_ACCOUNT_SID: AC...
 # TWILIO_API_KEY: SK...
 # TWILIO_API_SECRET: ...
+
+sops secrets/example.yaml
+# EXAMPLE_API_KEY: ...
 ```
 
-Then wire the flake and the wrapper:
+Then wire the flake and one generic wrapper:
 
 ```nix
 # nix/flake.nix — inputs
@@ -134,29 +138,60 @@ api-wrapper-flake.overlays.default
 # nix/home/scripts.nix
 apiWrapperPkg = pkgs.api-wrapper;
 
-# API wrapper — injects secrets from SOPS, then calls the Rust CLI.
-# The agent calls `api-wrapper <profile> <METHOD> <path>`;
-# secrets are never visible to it.
+# API wrapper — resolves the profile's sops_group, decrypts that group, and
+# pipes it to the Rust CLI. The agent calls `api-wrapper <profile> <METHOD>
+# <path>`; secrets are never visible to it.
 (writeScript "api-wrapper" {
   checkPhase = "skip";
   text = ''
-    ${pkgs.sops}/bin/sops decrypt --output-type json \
-      "${config.home.homeDirectory}/projects/personal/dotfiles/nix/secrets/twilio.yaml" \
-      | ${apiWrapperPkg}/bin/api-wrapper "$@"
+    bin=${apiWrapperPkg}/bin/api-wrapper
+
+    case "''${1:-}" in
+      profiles|show|help|--help|-h|--version|-V) exec "$bin" "$@";;
+    esac
+
+    profiles="''${API_PROFILES:-${config.home.homeDirectory}/.config/api-wrapper/profiles.json}"
+    profile="''${1:-}"
+    if [ -z "$profile" ]; then
+      echo "usage: api-wrapper <profile> <METHOD> <path>" >&2
+      exit 1
+    fi
+
+    group="$(${pkgs.jq}/bin/jq -r --arg p "$profile" \
+      '.profiles[$p].sops_group // empty' "$profiles")"
+    if [ -z "$group" ]; then
+      echo "api-wrapper: profile '$profile' has no sops_group" >&2
+      exit 1
+    fi
+
+    file="''${SECRETS_DIR:-${config.home.homeDirectory}/projects/personal/dotfiles/nix/secrets}/$group.yaml"
+    if [ ! -f "$file" ]; then
+      echo "api-wrapper: no sops group '$group' ($file)" >&2
+      exit 1
+    fi
+
+    ${pkgs.sops}/bin/sops decrypt --output-type json "$file" | "$bin" "$@"
   '';
 })
 ```
 
-Usage then carries no sops prefix at all:
+Usage carries no sops prefix:
 
 ```bash
 api-wrapper twilio GET '/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Balance.json'
+api-wrapper example-bearer GET '/v1/things'
 ```
 
-The wrapper is deliberately fixed to one sops group. If you add other
-providers, add another `writeScript` pointing at that group — do not let the
-agent pick the group via an environment variable, or it can point the wrapper
-at `ai.yaml` and exfiltrate unrelated secrets in a request body.
+Adding a provider: add a profile with `"sops_group": "<name>"` and create
+`secrets/<name>.yaml`. No wrapper edits.
+
+The group comes from the user-owned `profiles.json`, never from argv or an
+environment variable. Do not add an `API_SOPS_GROUP` escape hatch: that lets
+the agent point the wrapper at `ai.yaml` and exfiltrate unrelated secrets in a
+request body.
+
+The standalone `apiw` script in this repo implements the same logic for
+non-Nix use.
 
 This repo is not wired into `../dotfiles` yet: the flake input would break
 evaluation until the GitHub repo exists. Push it, then apply the patch above.

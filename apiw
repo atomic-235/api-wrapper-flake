@@ -1,0 +1,35 @@
+#!/bin/sh
+# Generic sops wrapper. The sops group is a property of the profile, so adding
+# a provider is a config + sops-file change, not a code change.
+#
+# Install as `apiw` (or set API_WRAPPER_BIN) to avoid recursing into itself.
+set -eu
+
+bin="${API_WRAPPER_BIN:-api-wrapper}"
+profiles="${API_PROFILES:-${XDG_CONFIG_HOME:-$HOME/.config}/api-wrapper/profiles.json}"
+
+case "${1:-}" in
+  profiles|show|help|--help|-h|--version|-V)
+    exec "$bin" "$@"
+    ;;
+esac
+
+profile="${1:-}"
+if [ -z "$profile" ]; then
+  echo "usage: api-wrapper <profile> <METHOD> <path>" >&2
+  exit 1
+fi
+
+group="$(jq -r --arg p "$profile" '.profiles[$p].sops_group // empty' "$profiles")"
+if [ -z "$group" ]; then
+  echo "api-wrapper: profile '$profile' has no sops_group in $profiles" >&2
+  exit 1
+fi
+
+file="${SECRETS_DIR:-$HOME/projects/personal/dotfiles/nix/secrets}/$group.yaml"
+if [ ! -f "$file" ]; then
+  echo "api-wrapper: no sops group '$group' ($file)" >&2
+  exit 1
+fi
+
+sops decrypt --output-type json "$file" | "$bin" "$@"
